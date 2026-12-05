@@ -1,6 +1,7 @@
-/* Token Launch Radar, model radar-3. Renders window.RADAR: sortable,
+/* Token Launch Radar, model radar-4. Renders window.RADAR: sortable,
    filterable board, live-token view, and a detail dialog per protocol with
-   the model's full equation, the revenue cross-check and the farm plan. */
+   the model's full equation (with numbers), the odds, the farm verdict,
+   the revenue cross-check and the farm plan. */
 (function () {
   var D = window.RADAR;
   if (!D) { document.getElementById('lede').textContent = 'No radar data (data.js missing).'; return; }
@@ -14,6 +15,7 @@
   var dlg = document.getElementById('detail');
   var dlgBody = document.getElementById('detail-body');
   var sortKey = 'rank', sortDir = 1;
+  var VERDICT_ORDER = { farm: 0, thin: 1, skip: 2 };
 
   function money(n) {
     if (n === null || n === undefined) return '—';
@@ -36,7 +38,28 @@
   document.getElementById('model-note').textContent =
     'Revenue data: ' + D.revenue_source + ', as of ' + D.revenue_as_of + '. ' +
     D.rows.filter(function (r) { return r.ann_rev_usd !== null; }).length +
-    ' of ' + D.board_size + ' rows record revenue; the rest carry a neutral 1.00 revenue quality.';
+    ' of ' + D.board_size + ' rows record revenue; revenue is a cross-check only, never a multiplier. ' +
+    'Odds model: logistic regression, held-out Brier ' + D.methodology.odds_brier_loo.toFixed(3) +
+    ' (leave-one-out) vs ' + D.methodology.odds_brier_baseline.toFixed(3) + ' for the global-rate baseline.';
+  document.getElementById('selfcheck').textContent =
+    'Self-check: board ' + D.board_size + ' rows, watchlist ' + D.watchlist_size + '/' + D.watchlist_size +
+    ' covered, model ' + D.model_version + ', snapshot ' + D.as_of + '. The build verifies the full watchlist, ' +
+    'the gate and two byte-identical runs before this page is written.';
+
+  /* Category multiples table, from the methodology the build embeds. */
+  var multRows = document.getElementById('mult-rows');
+  if (multRows && D.methodology && D.methodology.category_multiples) {
+    var entries = Object.keys(D.methodology.category_multiples).map(function (k) {
+      return { cat: k, v: D.methodology.category_multiples[k] };
+    });
+    entries.sort(function (a, b) { return b.v.shrunk - a.v.shrunk; });
+    multRows.innerHTML = entries.map(function (e) {
+      return '<tr><td>' + esc(e.cat) + '</td><td class="num">' + e.v.n + '</td>' +
+        '<td class="num">' + e.v.raw.toFixed(4) + '</td><td class="num"><b>' + e.v.shrunk.toFixed(4) + '</b></td></tr>';
+    }).join('') +
+    '<tr><td><i>Overall median (categories absent here)</i></td><td class="num">—</td><td class="num">—</td>' +
+    '<td class="num"><b>' + D.methodology.global_median_mcap_tvl.toFixed(4) + '</b></td></tr>';
+  }
 
   var cats = {}, chains = {};
   D.rows.forEach(function (r) {
@@ -57,6 +80,7 @@
     });
     list.sort(function (a, b) {
       var av = a[sortKey], bv = b[sortKey];
+      if (sortKey === 'farm_verdict') { av = VERDICT_ORDER[av]; bv = VERDICT_ORDER[bv]; }
       if (av === null || av === undefined) return 1;
       if (bv === null || bv === undefined) return -1;
       return (av < bv ? -1 : av > bv ? 1 : 0) * sortDir;
@@ -64,27 +88,31 @@
     return list;
   }
 
+  function verdictPill(v) {
+    return '<span class="pill verdict-' + v + '">' + v + '</span>';
+  }
+
   function render() {
     var list = filtered();
     var live = viewEl.value === 'live';
     rowsEl.innerHTML = list.map(function (r) {
       var rev = r.ann_rev_usd !== undefined ? r.ann_rev_usd : null;
-      var rpt = r.rev_per_tvl !== undefined && r.rev_per_tvl !== null ? (r.rev_per_tvl * 100).toFixed(2) + '%' : '—';
       var imp = live ? (r.mcap_usd !== null && r.mcap_usd !== undefined ? money(r.mcap_usd) : '—') : money(r.implied_value_usd);
-      var rq = (!live && r.revenue_quality !== undefined)
-        ? '<span class="sub">rev quality ' + r.revenue_quality.toFixed(2) + '×</span>' : '';
+      var odds = (!live && r.odds !== undefined) ? (r.odds * 100).toFixed(0) + '%' : '—';
+      var verdict = (!live && r.farm_verdict) ? verdictPill(r.farm_verdict) : '—';
       var audit = (!live && r.audit_count !== undefined)
         ? (r.audit_count > 0
           ? '<span class="pill">' + r.audit_count + ' audit' + (r.audit_count > 1 ? 's' : '') + '</span>'
           : '<span class="pill none">no audit listed</span>') : '';
       return '<tr data-slug="' + esc(r.slug) + '"><td>' + (live ? '—' : r.rank) + '</td>' +
-        '<td><b>' + esc(r.name) + '</b>' + rq + '</td>' +
+        '<td><b>' + esc(r.name) + '</b></td>' +
         '<td>' + esc(r.category || '—') + '</td>' +
         '<td>' + esc((r.chains || []).slice(0, 2).join(', ') || '—') + '</td>' +
         '<td class="num">' + money(r.tvl_usd) + '</td>' +
         '<td class="num">' + pct(r.change_7d) + '</td>' +
         '<td class="num">' + (live ? '—' : money(rev)) + '</td>' +
-        '<td class="num">' + (live ? '—' : rpt) + '</td>' +
+        '<td class="num">' + odds + '</td>' +
+        '<td class="num">' + verdict + '</td>' +
         '<td class="num"><b>' + imp + '</b> ' + audit + '</td></tr>';
     }).join('');
     countEl.textContent = list.length + ' of ' + (live ? D.live_size : D.board_size) +
@@ -115,8 +143,8 @@
     var hold = r.age_days === null ? 30 : r.age_days < 180 ? 60 : r.age_days < 365 ? 45 : 30;
     var chain = (r.chains && r.chains[0]) || 'its main chain';
     var c = (r.category || '').toLowerCase(), act;
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0) act = 'Lend $' + cap + ' of USDC on ' + r.name + ' (' + chain + ') and leave the deposit working.';
-    else if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0) act = 'Add $' + cap + ' of liquidity to ' + r.name + '\u2019s main pool on ' + chain + ' and leave it in place.';
+    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) act = 'Lend $' + cap + ' of USDC on ' + r.name + ' (' + chain + ') and leave the deposit working.';
+    else if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) act = 'Add $' + cap + ' of liquidity to ' + r.name + '\u2019s main pool on ' + chain + ' and leave it in place.';
     else if (c.indexOf('bridge') >= 0) act = 'Move $' + cap + ' of USDC to ' + chain + ' through ' + r.name + ', then put the bridged funds to work in its app.';
     else if (c.indexOf('stak') >= 0) act = 'Stake $' + cap + ' of the chain\u2019s staking asset via ' + r.name + ' and hold the receipt token.';
     else if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) act = 'Post $' + cap + ' of USDC as margin on ' + r.name + ' and open a single small hedged position.';
@@ -140,22 +168,30 @@
     var r = null;
     D.rows.forEach(function (x) { if (x.slug === slug) r = x; });
     if (!r) return;
-    var rev = r.ann_rev_usd, rq = r.revenue_quality;
+    var rev = r.ann_rev_usd;
     var cross = r.revenue_anchored_usd !== null && r.revenue_anchored_usd !== undefined
       ? money(r.revenue_anchored_usd) + ' at the category P/S of ' + r.category_ps.toFixed(1) + '×'
       : 'no revenue recorded, so no cross-check';
     var auditNote = r.audit_count > 0
       ? r.audit_count + ' audit' + (r.audit_count > 1 ? 's' : '') + ' listed by DefiLlama.'
       : 'No audit listed by DefiLlama. That is a missing record, not proof of no audit &mdash; check the protocol\u2019s own docs before farming.';
+    var verdictNote = r.farm_verdict === 'farm'
+      ? 'Expected farmer value ' + money(r.farm_expected_usd) + ' beats the cost ' + money(r.farm_cost_usd) + ' by more than 3×.'
+      : r.farm_verdict === 'thin'
+        ? 'Expected farmer value ' + money(r.farm_expected_usd) + ' beats the cost ' + money(r.farm_cost_usd) + ', but not by 3× — worth it only if you farm cheaply.'
+        : 'Expected farmer value ' + money(r.farm_expected_usd) + ' does not cover the cost ' + money(r.farm_cost_usd) + ' — skip unless the assumptions change.';
     dlgBody.innerHTML =
       '<h2>#' + r.rank + ' &mdash; ' + esc(r.name) + '</h2>' +
       '<p class="meta">' + esc(r.category || 'Uncategorized') + ' &middot; ' + esc((r.chains || []).join(', ') || 'no chain listed') +
       ' &middot; tracked ' + (r.age_days !== null ? r.age_days + ' days' : 'for an unknown time') + ' with no token</p>' +
-      '<div class="eq">' + money(r.tvl_usd) + ' TVL &times; cat. multiple &times; growth &times; maturity &times; ' +
-      '<span class="hl">revenue quality ' + rq.toFixed(2) + '×</span> = <span class="hl">' + money(r.implied_value_usd) + '</span></div>' +
+      '<div class="eq">' + money(r.tvl_usd) + ' TVL &times; ' + r.cat_mult.toFixed(4) + ' (cat.) &times; ' + r.growth_mult.toFixed(2) +
+      ' (growth) &times; ' + r.maturity_mult.toFixed(2) + ' (maturity) = ' + money(r.implied_pre_odds_usd) +
+      ' &times; <span class="hl">' + (r.odds * 100).toFixed(0) + '% odds</span> = <span class="hl">' + money(r.implied_value_usd) + '</span></div>' +
       '<dl class="kv">' +
       '<div><dt>TVL</dt><dd>' + money(r.tvl_usd) + '</dd></div>' +
       '<div><dt>7-day TVL change</dt><dd>' + (r.change_7d !== null ? (r.change_7d > 0 ? '+' : '') + r.change_7d.toFixed(1) + '%' : 'not reported') + '</dd></div>' +
+      '<div><dt>Token odds</dt><dd>' + (r.odds * 100).toFixed(0) + '% — logistic model on log TVL, log age and the category token rate (held-out Brier ' + D.methodology.odds_brier_loo.toFixed(3) + ' vs baseline ' + D.methodology.odds_brier_baseline.toFixed(3) + ')</dd></div>' +
+      '<div><dt>Farm verdict</dt><dd>' + verdictPill(r.farm_verdict) + ' ' + verdictNote + '</dd></div>' +
       '<div><dt>Annualized revenue</dt><dd>' + money(rev) + ' <span class="sub">30d + 90d windows to 14 Nov 2026</span></dd></div>' +
       '<div><dt>Revenue / TVL</dt><dd>' + (r.rev_per_tvl !== null ? (r.rev_per_tvl * 100).toFixed(2) + '%' : 'no revenue recorded') + '</dd></div>' +
       '<div><dt>Revenue-anchored value</dt><dd>' + cross + '</dd></div>' +

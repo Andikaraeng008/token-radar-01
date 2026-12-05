@@ -1,4 +1,4 @@
-// Token radar, model radar-3 (Node 22, standard library only).
+// Token radar, model radar-4 (Node 22, standard library only).
 //
 // Reads two sealed inputs and writes one ranked board:
 //   1. the snapshot at /input/snapshot.json (or --input), 758 protocols as of

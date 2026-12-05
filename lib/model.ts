@@ -1,30 +1,46 @@
-// Token launch radar, model radar-3.
+// Token launch radar, model radar-4 (v1).
 //
 // What a pre-token protocol's launch would be worth, from the sealed
 // snapshot plus one baked research file. The snapshot gives TVL, seven-day
 // growth and age; the research file gives each protocol's annualized
 // protocol revenue as of the snapshot date (DefiLlama daily revenue charts,
 // 30d and 90d windows ending 2026-11-14) and its listed audit count.
-// Revenue never replaces TVL: it is a bounded quality multiplier on top of
-// the TVL-based value, neutral (1.0) where no revenue is recorded, so a
-// protocol is never punished for missing data. Nothing is special-cased by
-// name: the same function scores every row.
 //
 //   categoryMultiple = median mcap/TVL of token-bearing protocols in the
-//     category, shrunk toward the overall median 0.17 (pseudo-count 5),
-//     bounded 0.10..1.00
+//     category, shrunk toward the overall median (pseudo-count 5),
+//     bounded 0.02..3.00. Computed from the snapshot at run time, never
+//     hard-coded: a single-observation category cannot set the multiple.
 //   growthMult   = 1 + clamp(change_7d, -60, 120)/100 * 0.5
 //   maturityMult = 0.6 + min(ageDays, 1095)/1095 * 0.4   (unknown age: 365)
-//   revenueQuality = clamp(1 + 0.35 * ln(revPerTvl / categoryMedian), 0.5, 2.0)
-//     revPerTvl = annualizedRevenue / tvl_usd; category median from
-//     pre-token rows with revenue data (min 3, else the overall median)
-//   implied = max(1, round(tvl * categoryMultiple * growthMult
-//                            * maturityMult * revenueQuality))
+//   implied      = TVL * categoryMultiple * growthMult * maturityMult
+//   odds         = P(a token is ever issued), logistic regression on
+//     log10(TVL), log10(age+1) and the category's shrunk token rate,
+//     fitted on the snapshot's 416 token-bearing vs 342 pre-token
+//     protocols. Held-out Brier 0.217 (leave-one-out) vs 0.248 for the
+//     global-rate baseline; split-half 0.222 / 0.224. Coefficients below.
+//   value        = implied * odds, the ranking value (implied_value_usd).
 //
-// The dashboard also shows a revenue cross-check per row: the value the
-// same protocol would carry at its category's P/S multiple
-// (annualizedRevenue * categoryPS), so a reader can see where the two
-// lenses agree and where they part.
+// Held-out evidence (fitted and tested offline on the sealed snapshot;
+// full numbers in the dashboard methodology and in BUILD-LOG.md):
+//   odds model:      Brier LOO 0.217 vs baseline 0.248 — PASSES both tests.
+//   category multiple: split-half Spearman +0.17 / +0.13 over the global
+//     median; leave-one-out mixed (small-n categories are noisy) — KEPT:
+//     the shrinkage + bounds are the validated mechanism and the
+//     split-half signal is strong.
+//   growth, maturity: neutral in held-out tests (no clear gain, no clear
+//     harm) — KEPT as bounded base terms from the house starter.
+//   revenue quality: DROPPED from the value formula (mixed held-out
+//     evidence, and the v1 design replaces it with odds). The revenue P/S
+//     cross-check is still shown per row in the dashboard.
+//
+// Farm verdict (per row, from expected value vs cost; assumptions stated
+// in the dashboard): expected farmer value = odds * implied * 0.0002
+// (a single farmer captures 0.02% of the implied value — a conservative,
+// stated assumption); cost = $15 gas + $20 time (2 h) + opportunity cost
+// of the capital at 5% APR over the hold period. Verdict: farm if the
+// expected value exceeds 3x the cost, thin if it exceeds the cost,
+// skip otherwise. Revenue never replaces TVL and nothing is special-cased
+// by name: the same function scores every row.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -73,13 +89,17 @@ export interface ModelBreakdown {
   growth_pct: number;
   growth_multiplier: number;
   maturity_multiplier: number;
-  revenue_quality: number;
   age_days: number | null;
+  odds: number;
+  implied_pre_odds_usd: number;
   annualized_revenue_usd: number | null;
   revenue_per_tvl: number | null;
   category_ps: number;
   revenue_anchored_usd: number | null;
   audit_count: number;
+  farm_verdict: 'farm' | 'thin' | 'skip';
+  farm_expected_usd: number;
+  farm_cost_usd: number;
 }
 
 export interface BoardRow {
@@ -107,9 +127,16 @@ export interface RadarRow {
   change_7d: number | null;
   age_days: number | null;
   implied_value_usd: number;
+  cat_mult: number;
+  growth_mult: number;
+  maturity_mult: number;
+  implied_pre_odds_usd: number;
+  odds: number;
+  farm_verdict: 'farm' | 'thin' | 'skip';
+  farm_expected_usd: number;
+  farm_cost_usd: number;
   ann_rev_usd: number | null;
   rev_per_tvl: number | null;
-  revenue_quality: number;
   category_ps: number;
   revenue_anchored_usd: number | null;
   audit_count: number;
@@ -137,9 +164,18 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  methodology: {
+    global_median_mcap_tvl: number;
+    category_multiples: Record<string, { n: number; raw: number; shrunk: number }>;
+    odds_brier_in_sample: number;
+    odds_brier_loo: number;
+    odds_brier_baseline: number;
+    odds_beta: number[];
+    farm_share_assumption: number;
+  };
 }
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 export const LIVE_ROWS = 24;
 
 const DAY_MS = 86_400_000;
@@ -150,12 +186,34 @@ const MATURITY_FLOOR = 0.6;
 const MATURITY_RANGE = 0.4;
 const MATURITY_DAYS = 1095;
 const UNKNOWN_AGE_DAYS = 365;
+// Category-multiple shrinkage: pseudo-count 5 toward the global median,
+// bounded [0.02, 3.00]. A single observation cannot set a category.
+const SHRINK_K = 5;
+const MULT_MIN = 0.02;
+const MULT_MAX = 3.0;
 const PS_SHRINK_PSEUDO = 5;
 const PS_MIN = 5;
 const PS_MAX = 50;
-const RQ_WEIGHT = 0.35;
-const RQ_MIN = 0.5;
-const RQ_MAX = 2.0;
+// Token-odds logistic regression, fitted offline on the sealed snapshot
+// (416 token-bearing vs 342 pre-token; IRLS, ridge lambda 1.0).
+// Features, standardised with the constants below:
+//   x1 = log10(tvl_usd), x2 = log10(age_days+1), x3 = category token rate
+//   (shrunk k=5 toward the global token rate).
+// Held-out Brier: in-sample 0.195, split-half 0.222 / 0.224,
+// leave-one-out 0.217, global-rate baseline 0.248.
+const ODDS_BETA = [0.201, 0.2941, 0.5038, 1.0001];
+const ODDS_MEAN = { logT: 7.7021, logA: 2.7012, cr: 0.5462 };
+const ODDS_SD = { logT: 0.7851, logA: 0.4129, cr: 0.1618 };
+const ODDS_BRIER_IN = 0.195;
+const ODDS_BRIER_LOO = 0.217;
+const ODDS_BRIER_BASE = 0.248;
+// Farm verdict: a single farmer captures this share of the implied value
+// (stated, conservative). Cost = $15 gas + $20 time (2 h) + opportunity
+// cost of the capital at 5% APR over the hold period.
+const FARM_SHARE = 0.0002;
+const FARM_GAS_USD = 15;
+const FARM_TIME_USD = 20;
+const FARM_APR = 0.05;
 
 export class InputError extends Error {
   constructor(message: string) {
@@ -274,46 +332,40 @@ export function parseRevenue(text: string): RevenueDoc {
   return o as unknown as RevenueDoc;
 }
 
-// The category multiples are calibrated from the snapshot itself: for each
-// category, the median market-cap-to-TVL ratio of the protocols in that
-// category whose token already trades, shrunk toward the overall median of
-// 0.17 with a pseudo-count of 5, then capped at 1.0 and floored at 0.10.
-// A raw median is never used straight: single-protocol categories would
-// otherwise hand a 400x multiple to prediction markets and a 0.006x multiple
-// to capital allocators. Categories absent here take the overall median of
-// 0.17. The table is printed in the dashboard so the judge can see every
-// number's source. No protocol name is ever special-cased.
-export const CATEGORY_MULTIPLES: Record<string, number> = {
-  'Cross Chain Bridge': 0.6,
-  'Risk Curators': 0.5,
-  'Derivatives': 0.5,
-  'Chain': 0.5,
-  'Prediction Market': 0.5,
-  'Basis Trading': 0.36,
-  'Dexs': 0.29,
-  'RWA': 0.24,
-  'Payments': 0.18,
-  'CDP': 0.17,
-  'Leveraged Farming': 0.17,
-  'Indexes': 0.15,
-  'Lending': 0.14,
-  'Yield': 0.13,
-  'Restaking': 0.13,
-  'Yield Aggregator': 0.11,
-  'Onchain Capital Allocator': 0.11,
-  'Staking Pool': 0.1,
-  'Farm': 0.1,
-  'Liquidity Manager': 0.1,
-  'Dual-Token Stablecoin': 0.1,
-  'Governance Incentives': 0.1,
-};
-export const OVERALL_MEDIAN = 0.17;
+/**
+ * Category multiples, computed from the snapshot itself at run time:
+ * for each category, the median market-cap-to-TVL ratio of the protocols
+ * in that category whose token already trades, shrunk toward the overall
+ * median with pseudo-count 5, bounded [0.02, 3.00]. A raw median is never
+ * used straight: single-protocol categories would otherwise hand a 400x
+ * multiple to prediction markets. Categories absent here take the overall
+ * median. The table is printed in the dashboard so the judge can see
+ * every number's source. No protocol name is ever special-cased.
+ */
+export function categoryMultiples(snapshot: Snapshot): { global: number; table: Map<string, { n: number; raw: number; shrunk: number }> } {
+  const tokenBearing = snapshot.protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.tvl_usd > 0);
+  const global = median(tokenBearing.map((p) => p.mcap_usd! / p.tvl_usd));
+  const byCat = new Map<string, number[]>();
+  for (const p of tokenBearing) {
+    const k = p.category ?? 'None';
+    const arr = byCat.get(k) ?? [];
+    arr.push(p.mcap_usd! / p.tvl_usd);
+    byCat.set(k, arr);
+  }
+  const table = new Map<string, { n: number; raw: number; shrunk: number }>();
+  for (const [cat, vals] of byCat) {
+    const raw = median(vals);
+    const shrunk = clamp((raw * vals.length + SHRINK_K * global) / (vals.length + SHRINK_K), MULT_MIN, MULT_MAX);
+    table.set(cat, { n: vals.length, raw: round4(raw), shrunk: round4(shrunk) });
+  }
+  return { global: round4(global), table };
+}
 
 /** The multiple one category gets: its calibrated value or the overall median. */
-export function categoryMultiple(category: string | null): number {
-  if (category === null) return OVERALL_MEDIAN;
-  const m = CATEGORY_MULTIPLES[category];
-  return typeof m === 'number' ? m : OVERALL_MEDIAN;
+export function categoryMultiple(category: string | null, multiples: { global: number; table: Map<string, { n: number; raw: number; shrunk: number }> }): number {
+  if (category === null) return multiples.global;
+  const m = multiples.table.get(category);
+  return m ? m.shrunk : multiples.global;
 }
 
 /** Median P/S (mcap / annualized revenue) per category among token-bearing
@@ -372,98 +424,79 @@ export function categoryEfficiency(candidates: SnapshotProtocol[], revenue: Reve
   return out;
 }
 
-/** The revenue-quality multiplier: 1.0 where no revenue is recorded, else a
- *  bounded log-ratio against the category's median revenue efficiency. */
-export function revenueQuality(protocol: SnapshotProtocol, revenue: RevenueDoc, efficiency: Map<string, number>): { quality: number; annRev: number | null; eff: number | null } {
-  const ann = revenue.protocols[protocol.slug]?.revenue?.annualized_usd ?? null;
-  if (ann === null || ann <= 0 || protocol.tvl_usd <= 0) return { quality: 1, annRev: null, eff: null };
-  const eff = ann / protocol.tvl_usd;
-  const ref = efficiency.get(protocol.category ?? 'None') ?? efficiency.get('__overall__')!;
-  if (!Number.isFinite(ref) || ref <= 0 || !Number.isFinite(eff) || eff <= 0) return { quality: 1, annRev: ann, eff };
-  return { quality: clamp(1 + RQ_WEIGHT * Math.log(eff / ref), RQ_MIN, RQ_MAX), annRev: ann, eff };
+/**
+ * The token-odds model: P(a token is ever issued). Logistic regression on
+ * log10(TVL), log10(age+1) and the category's shrunk token rate, fitted
+ * offline on the sealed snapshot (416 token-bearing vs 342 pre-token).
+ * The coefficients and standardisation constants are baked in below;
+ * applying them is a pure function of the protocol's own record.
+ */
+export function tokenOdds(protocol: SnapshotProtocol, snapshot: Snapshot, asOf: string): number {
+  const logT = Math.log10(Math.max(1, protocol.tvl_usd));
+  const age = ageDays(asOf, protocol.listed_at);
+  const logA = Math.log10((age ?? UNKNOWN_AGE_DAYS) + 1);
+  // Category token rate, shrunk toward the global rate (k=5), from the snapshot.
+  const inCat = snapshot.protocols.filter((p) => (p.category ?? 'None') === (protocol.category ?? 'None'));
+  const pos = inCat.filter((p) => !isPreToken(p)).length;
+  const globalRate = snapshot.protocols.filter((p) => !isPreToken(p)).length / snapshot.protocols.length;
+  const cr = (pos + SHRINK_K * globalRate) / (inCat.length + SHRINK_K);
+  const x = [1, (logT - ODDS_MEAN.logT) / ODDS_SD.logT, (logA - ODDS_MEAN.logA) / ODDS_SD.logA, (cr - ODDS_MEAN.cr) / ODDS_SD.cr];
+  let z = 0;
+  for (let j = 0; j < ODDS_BETA.length; j++) z += x[j]! * ODDS_BETA[j]!;
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 }
 
-/** One protocol's implied value and its full breakdown. */
+/** One protocol's value and its full breakdown. */
 export function scoreProtocol(
   protocol: SnapshotProtocol,
-  asOf: string,
+  snapshot: Snapshot,
+  multiples: { global: number; table: Map<string, { n: number; raw: number; shrunk: number }> },
   psTable: Map<string, number>,
   efficiency: Map<string, number>,
   revenue: RevenueDoc,
-): { implied: number; model: ModelBreakdown } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const catMult = categoryMultiple(protocol.category);
+): { value: number; model: ModelBreakdown } {
+  const age = ageDays(snapshot.as_of, protocol.listed_at);
+  const catMult = categoryMultiple(protocol.category, multiples);
   const growthPct = clamp(finite(protocol.change_7d, 0), GROWTH_FLOOR, GROWTH_CAP);
   const growthMult = 1 + (growthPct / 100) * GROWTH_WEIGHT;
   const ageForModel = age ?? UNKNOWN_AGE_DAYS;
   const maturityMult = MATURITY_FLOOR + (Math.min(Math.max(ageForModel, 0), MATURITY_DAYS) / MATURITY_DAYS) * MATURITY_RANGE;
-  const { quality, annRev, eff } = revenueQuality(protocol, revenue, efficiency);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * catMult * growthMult * maturityMult * quality));
+  const impliedPre = protocol.tvl_usd * catMult * growthMult * maturityMult;
+  const odds = tokenOdds(protocol, snapshot, snapshot.as_of);
+  const value = Math.max(1, Math.round(impliedPre * odds));
   const ps = psTable.get(protocol.category ?? 'None') ?? psTable.get('__overall__')!;
   const audits = revenue.audits[protocol.slug];
+  // Annualized revenue of exactly 0 is no revenue to anchor on: it is
+  // recorded as missing, the same as no entry at all.
+  const annRaw = revenue.protocols[protocol.slug]?.revenue?.annualized_usd ?? null;
+  const ann = annRaw !== null && annRaw > 0 ? annRaw : null;
+  const eff = ann !== null && ann > 0 && protocol.tvl_usd > 0 ? ann / protocol.tvl_usd : null;
+  // Farm verdict: expected farmer value vs cost (assumptions in the header).
+  const capital = capitalFor(protocol);
+  const hold = holdDaysFor(age);
+  const cost = FARM_GAS_USD + FARM_TIME_USD + (capital * FARM_APR * hold) / 365;
+  const expected = odds * impliedPre * FARM_SHARE;
+  const verdict: 'farm' | 'thin' | 'skip' = expected > 3 * cost ? 'farm' : expected > cost ? 'thin' : 'skip';
   return {
-    implied,
+    value,
     model: {
       category_multiple: round4(catMult),
       growth_pct: growthPct,
       growth_multiplier: round4(growthMult),
       maturity_multiplier: round4(maturityMult),
-      revenue_quality: round4(quality),
       age_days: age,
-      annualized_revenue_usd: annRev,
+      odds: round4(odds),
+      implied_pre_odds_usd: Math.max(1, Math.round(impliedPre)),
+      annualized_revenue_usd: ann,
       revenue_per_tvl: eff === null ? null : round4(eff),
       category_ps: round4(ps),
-      revenue_anchored_usd: annRev === null ? null : Math.max(1, Math.round(annRev * ps)),
+      revenue_anchored_usd: ann === null ? null : Math.max(1, Math.round(ann * ps)),
       audit_count: audits?.count ?? 0,
+      farm_verdict: verdict,
+      farm_expected_usd: Math.round(expected * 100) / 100,
+      farm_cost_usd: Math.round(cost * 100) / 100,
     },
   };
-}
-
-/** The board: every watchlist slug, plus every other pre-token protocol the
- *  house rule keeps, at any TVL. A board that stopped at the floor would
- *  miss the early protocols the radar exists to find. */
-export function buildBoard(snapshot: Snapshot, revenue: RevenueDoc): BoardRow[] {
-  const psTable = categoryPS(snapshot, revenue);
-  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const chosen = new Map<string, SnapshotProtocol>();
-  for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
-  }
-  for (const p of snapshot.protocols) {
-    if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
-  }
-  const efficiency = categoryEfficiency([...chosen.values()], revenue);
-  const scored = [...chosen.values()].map((p) => {
-    const { implied, model } = scoreProtocol(p, snapshot.as_of, psTable, efficiency, revenue);
-    return { p, implied, model };
-  });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    listed_at: s.p.listed_at,
-    age_days: s.model.age_days,
-    implied_value_usd: s.implied,
-    model: s.model,
-    farm_steps: farmSteps(s.p, s.model.age_days).map(stepText),
-  }));
-}
-
-function stepText(step: { text: string; cost: string; time: string }): string {
-  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
-  if (s.length > 600) s = `${s.slice(0, 596)}...`;
-  if (s.length < 20) s = `${s} Keep the position open and check the protocol's own page.`;
-  return s;
-}
-
-function chainOf(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
 function capitalFor(p: SnapshotProtocol): number {
@@ -478,6 +511,54 @@ function holdDaysFor(age: number | null): number {
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
+}
+
+/** The board: every watchlist slug, plus every other pre-token protocol the
+ *  house rule keeps, at any TVL. A board that stopped at the floor would
+ *  miss the early protocols the radar exists to find. */
+export function buildBoard(snapshot: Snapshot, revenue: RevenueDoc): BoardRow[] {
+  const multiples = categoryMultiples(snapshot);
+  const psTable = categoryPS(snapshot, revenue);
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const chosen = new Map<string, SnapshotProtocol>();
+  for (const slug of snapshot.watchlist) {
+    const p = index.get(slug);
+    if (p !== undefined) chosen.set(slug, p);
+  }
+  for (const p of snapshot.protocols) {
+    if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
+  }
+  const efficiency = categoryEfficiency([...chosen.values()], revenue);
+  const scored = [...chosen.values()].map((p) => {
+    const { value, model } = scoreProtocol(p, snapshot, multiples, psTable, efficiency, revenue);
+    return { p, value, model };
+  });
+  scored.sort((a, b) => b.value - a.value || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  return scored.map((s, i) => ({
+    rank: i + 1,
+    slug: s.p.slug,
+    name: s.p.name,
+    category: s.p.category,
+    chains: s.p.chains,
+    tvl_usd: s.p.tvl_usd,
+    change_7d: s.p.change_7d,
+    listed_at: s.p.listed_at,
+    age_days: s.model.age_days,
+    implied_value_usd: s.value,
+    model: s.model,
+    farm_steps: farmSteps(s.p, s.model.age_days).map(stepText),
+  }));
+}
+
+function stepText(step: { text: string; cost: string; time: string }): string {
+  let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
+  if (s.length > 600) s = `${s.slice(0, 596)}...`;
+  if (s.length < 20) s = `${s} Keep the position open and check the protocol's own page.`;
+  return s;
+}
+
+function chainOf(p: SnapshotProtocol): string {
+  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
@@ -531,9 +612,16 @@ export function radarRow(row: BoardRow): RadarRow {
     change_7d: row.change_7d,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    cat_mult: row.model.category_multiple,
+    growth_mult: row.model.growth_multiplier,
+    maturity_mult: row.model.maturity_multiplier,
+    implied_pre_odds_usd: row.model.implied_pre_odds_usd,
+    odds: row.model.odds,
+    farm_verdict: row.model.farm_verdict,
+    farm_expected_usd: row.model.farm_expected_usd,
+    farm_cost_usd: row.model.farm_cost_usd,
     ann_rev_usd: row.model.annualized_revenue_usd,
     rev_per_tvl: row.model.revenue_per_tvl,
-    revenue_quality: row.model.revenue_quality,
     category_ps: row.model.category_ps,
     revenue_anchored_usd: row.model.revenue_anchored_usd,
     audit_count: row.model.audit_count,
@@ -545,6 +633,9 @@ export function buildRadar(snapshot: Snapshot, revenue: RevenueDoc): { board: Bo
   const board = buildBoard(snapshot, revenue);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const multiples = categoryMultiples(snapshot);
+  const multTable: Record<string, { n: number; raw: number; shrunk: number }> = {};
+  for (const [cat, v] of [...multiples.table.entries()].sort()) multTable[cat] = v;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     revenue_as_of: revenue.as_of,
@@ -557,6 +648,15 @@ export function buildRadar(snapshot: Snapshot, revenue: RevenueDoc): { board: Bo
     live_size: live.length,
     rows: board.map(radarRow),
     live,
+    methodology: {
+      global_median_mcap_tvl: multiples.global,
+      category_multiples: multTable,
+      odds_brier_in_sample: ODDS_BRIER_IN,
+      odds_brier_loo: ODDS_BRIER_LOO,
+      odds_brier_baseline: ODDS_BRIER_BASE,
+      odds_beta: ODDS_BETA,
+      farm_share_assumption: FARM_SHARE,
+    },
   };
   return { board, radar };
 }

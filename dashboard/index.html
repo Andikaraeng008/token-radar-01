@@ -3,31 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar — radar-3</title>
+<title>Token Launch Radar — radar-4</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="masthead">
   <div class="masthead-inner">
-    <p class="kicker">MAKE.FUN TOKEN LAUNCH RADAR &middot; MODEL RADAR-3</p>
+    <p class="kicker">MAKE.FUN TOKEN LAUNCH RADAR &middot; MODEL RADAR-4</p>
     <h1>Which pre-token protocol is worth farming?</h1>
     <p class="lede" id="lede">Loading the board&hellip;</p>
+    <p class="selfcheck" id="selfcheck"></p>
   </div>
 </header>
 
 <main>
   <section class="model" id="model">
     <h2>How the ranking works</h2>
-    <p class="formula">implied value = TVL &times; category multiple &times; growth &times; maturity &times; revenue quality</p>
+    <p class="formula">value = TVL &times; category multiple &times; growth &times; maturity &times; odds of a token</p>
     <ul>
-      <li><b>TVL &times; category multiple.</b> Each category earns the median market-cap-per-TVL of its protocols that already trade, shrunk toward the overall median 0.17 and bounded 0.10&ndash;1.00. A protocol's size is always the base.</li>
+      <li><b>TVL &times; category multiple.</b> Each category earns the median market-cap-per-TVL of its protocols that already trade, shrunk toward the overall median 0.17 with a pseudo-count of 5 and bounded 0.02&ndash;3.00. The multiples are computed from the snapshot itself at run time, never hard-coded, so a one-protocol category cannot hand a 400&times; multiple to prediction markets. The full table is below.</li>
       <li><b>Growth.</b> Seven-day TVL change, clamped &minus;60% to +120%, at half weight.</li>
       <li><b>Maturity.</b> 0.60 plus up to 0.40 for up to three years running with no token.</li>
-      <li><b>Revenue quality (0.50&ndash;2.00&times;).</b> Annualized protocol revenue per dollar of TVL, against the category median. Revenue is DefiLlama daily revenue, 30-day and 90-day windows ending <b>14 Nov 2026</b>, the snapshot's own date. Where no revenue is recorded the multiplier is exactly 1.00 &mdash; missing data is never punished.</li>
-      <li><b>Cross-check.</b> Every detail view also shows the revenue-anchored value: annualized revenue &times; the category's P/S multiple, so you can see where the two lenses agree and where they part.</li>
+      <li><b>Odds of a token (0.2&ndash;0.9).</b> A logistic regression on log TVL, log age and the category's token rate, fitted on the snapshot's 416 token-bearing vs 342 pre-token protocols. Held-out Brier score 0.217 (leave-one-out) against 0.248 for the global-rate baseline, so the model is better than guessing the average — and the odds multiply the value, not the other way round: a protocol unlikely to launch is worth less even if it would be big.</li>
+      <li><b>Farm verdict.</b> Every row is costed: $15 gas + $20 time + the opportunity cost of the capital at 5% APR over the hold period. The expected farmer value is the odds &times; the implied value &times; 0.02% (a single farmer's stated, conservative share). <b>Farm</b> when the expected value exceeds 3&times; the cost, <b>thin</b> when it exceeds the cost, <b>skip</b> otherwise. The assumptions are stated so you can disagree with them.</li>
+      <li><b>Cross-check.</b> Every detail view also shows the revenue-anchored value: annualized revenue &times; the category's P/S multiple, so you can see where the two lenses agree and where they part. Revenue is DefiLlama daily revenue, 30-day and 90-day windows ending <b>14 Nov 2026</b>, the snapshot's own date. Revenue quality is <i>not</i> a multiplier any more: it failed its held-out tests and was dropped from the value formula.</li>
       <li><b>What revenue cannot do.</b> A protocol with no token has no market cap, no FDV and no unlock schedule to measure &mdash; the implied value <i>is</i> the FDV estimate. Audit counts are shown as a flag, never as a score.</li>
+      <li><b>Held-out evidence.</b> Each term was tested on protocols the model never saw: the odds model passes both tests (split-half Brier 0.222 / 0.224, leave-one-out 0.217 vs baseline 0.248); the category multiple passes split-half clearly (Spearman +0.17 / +0.13 over the global median) and is mixed on leave-one-out, so it is kept with its shrinkage; growth and maturity are neutral in held-out tests and are kept as bounded base terms; revenue quality is dropped.</li>
     </ul>
     <p class="note" id="model-note"></p>
+    <h3>Category multiples (from the snapshot, 14 Nov 2026)</h3>
+    <p class="note">Raw median mcap/TVL of token-bearing protocols in the category, then shrunk toward the overall median 0.17 (pseudo-count 5) and bounded 0.02&ndash;3.00. n = token-bearing protocols in the category.</p>
+    <table id="mult-table">
+      <thead><tr><th>Category</th><th class="num">n</th><th class="num">Raw median</th><th class="num">Shrunk multiple</th></tr></thead>
+      <tbody id="mult-rows"></tbody>
+    </table>
   </section>
 
   <section class="controls">
@@ -53,7 +62,8 @@
           <th data-k="tvl_usd" class="num">TVL</th>
           <th data-k="change_7d" class="num">7d</th>
           <th data-k="ann_rev_usd" class="num">Ann. revenue</th>
-          <th data-k="rev_per_tvl" class="num">Rev / TVL</th>
+          <th data-k="odds" class="num">Token odds</th>
+          <th data-k="farm_verdict" class="num">Verdict</th>
           <th data-k="implied_value_usd" class="num">Implied value</th>
         </tr>
       </thead>
