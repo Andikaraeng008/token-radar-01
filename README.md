@@ -1,5 +1,9 @@
 # Token Radar — radar-4
 
+[![make.fun](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
+[![Rank](https://make.fun/badge/token-radar-01/Andikaraeng008/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01)
+[![Reward](https://make.fun/badge/token-radar-01/Andikaraeng008/token-radar-01/reward.svg)](https://make.fun/bounty/token-radar-01)
+
 The next token launches, ranked: a program that reads one snapshot of the protocol
 universe (758 protocols, 40 on the watchlist, as of 2026-11-14) and returns a
 ranked board of the 198 pre-token protocols worth watching, strongest first.
