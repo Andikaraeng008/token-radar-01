@@ -48,8 +48,10 @@ if (!existsSync(revenuePath)) fail(`no revenue research at ${revenuePath}: the b
 const out = flag('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(snapshotPath, 'utf8'));
-const revenue = parseRevenue(readFileSync(revenuePath, 'utf8'));
-if (revenue.as_of !== snapshot.as_of) fail(`revenue research is as of ${revenue.as_of} but the snapshot is as of ${snapshot.as_of}: the two must share a date`);
+const revenueText = readFileSync(revenuePath, 'utf8');
+const revenueAsOf = (JSON.parse(revenueText) as { as_of?: unknown }).as_of;
+if (revenueAsOf !== snapshot.as_of) fail(`revenue research is as of ${revenueAsOf} but the snapshot is as of ${snapshot.as_of}: the two must share a date`);
+const revenue = parseRevenue(revenueText);
 
 const { board, radar } = buildRadar(snapshot, revenue);
 const issue = boardIssue(board, snapshot);
@@ -85,8 +87,14 @@ writeFileSync(
   buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }),
 );
 
+const dossierBytes = statSync(join(out, 'dossier.json')).size;
+const dollars = (n: number): string => (n >= 1_000_000 ? `$${(n / 1_000_000).toFixed(1)}M` : `$${Math.round(n).toLocaleString('en-US')}`);
+const top = board.slice(0, 5).map((r) => `#${r.rank} ${r.name} ${dollars(r.implied_value_usd)}`).join(', ');
+
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: revenue as of ${radar.revenue_as_of}, ${board.filter((r) => r.model.annualized_revenue_usd !== null).length} rows with revenue data\n` +
+    `token radar: revenue as of ${radar.as_of}, ${board.filter((r) => r.revenue_annualized_usd !== null).length} rows with revenue data\n` +
+    `token radar: top 5: ${top}\n` +
+    `token radar: farm ${radar.farm_counts.farm} / thin ${radar.farm_counts.thin} / skip ${radar.farm_counts.skip}; dossier ${dossierBytes.toLocaleString('en-US')} bytes\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')}, ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
